@@ -25,7 +25,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.components import persistent_notification
 
-from .const import DOMAIN, CONF_XIAOMI_CLOUD
+from .const import DOMAIN, CONF_PASS_TOKEN, CONF_XIAOMI_CLOUD
 from .utils import RC4, aiohttp_retry, local_zone, logger_filter
 from micloud import miutils
 from micloud.micloudexception import MiCloudException
@@ -97,11 +97,95 @@ class MiotCloud(micloud.MiCloud):
         self.cookies = {}
         self.attrs = {}
         self.hass_entry = hass_entry
+        self._auth_lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
+        self._last_refresh_at = 0
+        self._last_refresh_result = None
+        self._last_refresh_persisted = False
 
     @property
     def unique_id(self):
         uid = self.user_id or self.username
         return f'{uid}-{self.default_server}-{self.sid}'
+
+    @staticmethod
+    def _cookie_value(cookies, name):
+        """Return a cookie value without assuming its domain."""
+        if not cookies:
+            return None
+        try:
+            value = cookies.get(name)
+            value = getattr(value, 'value', value)
+            if value:
+                return value
+        except Exception:
+            pass
+        try:
+            for cookie_name, cookie in cookies.items():
+                if cookie_name == name:
+                    value = getattr(cookie, 'value', cookie)
+                    if value:
+                        return value
+        except Exception:
+            pass
+        try:
+            for cookie in cookies:
+                cookie_name = getattr(cookie, 'name', None) or getattr(cookie, 'key', None)
+                if cookie_name == name:
+                    value = getattr(cookie, 'value', None)
+                    if value:
+                        return value
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _cookie_dict(cookies):
+        """Copy cookie values without relying on one cookie domain."""
+        if not cookies:
+            return {}
+        values = {}
+        try:
+            values.update(cookies.get_dict())
+        except Exception:
+            pass
+        if isinstance(cookies, dict):
+            values.update({k: v for k, v in cookies.items() if v})
+        try:
+            for name, cookie in cookies.items():
+                value = getattr(cookie, 'value', cookie)
+                if name and value:
+                    values[name] = value
+        except Exception:
+            pass
+        try:
+            for cookie in cookies:
+                name = getattr(cookie, 'name', None) or getattr(cookie, 'key', None)
+                value = getattr(cookie, 'value', None)
+                if name and value:
+                    values[name] = value
+        except Exception:
+            pass
+        return values
+
+    @staticmethod
+    def _safe_path(value):
+        """Return a URL/API path without query parameters or credentials."""
+        text = str(value)
+        parsed = parse.urlparse(text)
+        return parsed.path or text.split('?', 1)[0]
+
+    def _capture_pass_token(self, value=None, cookies=None):
+        """Keep the account passToken when Xiaomi returns it in either place."""
+        value = value or self._cookie_value(cookies, 'passToken')
+        if not value:
+            session = getattr(self, 'session', None)
+            value = self._cookie_value(getattr(session, 'cookies', None), 'passToken')
+        if not value:
+            value = (getattr(self, 'cookies', None) or {}).get('passToken')
+        if value:
+            self.pass_token = value
+        return self.pass_token
 
     async def async_get_properties_for_mapping(self, did, mapping: dict):
         pms = []
@@ -185,54 +269,132 @@ class MiotCloud(micloud.MiCloud):
             vls = [val]
         return vls.pop(0)
 
-    async def async_check_auth(self, *, notify: bool = True):
-        if self.service_token:
-            api = 'v2/message/v2/check_new_msg'
-            dat = {'begin_at': int(time.time()) - 60}
-            try:
-                rdt = await self.async_request_api(api, dat, method='POST') or {}
+    async def async_check_auth(
+        self,
+        *,
+        notify: bool = True,
+        force: bool = False,
+        allow_refresh: bool = True,
+        observed_token=None,
+    ):
+        lock = getattr(self, '_auth_lock', None)
+        if lock is None:
+            lock = self._auth_lock = asyncio.Lock()
+        async with lock:
+            if (
+                observed_token
+                and self.service_token
+                and self.service_token != observed_token
+            ):
+                return True
+            observed_token = self.service_token
+            if self.service_token and not force:
+                api = 'v2/message/v2/check_new_msg'
+                dat = {'begin_at': int(time.time()) - 60}
+                try:
+                    rdt = await self.async_request_api(
+                        api,
+                        dat,
+                        method='POST',
+                        _auth_retry=False,
+                    )
+                except (
+                    requests.exceptions.RequestException,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                ):
+                    return None
+                if rdt is None or not isinstance(rdt, dict):
+                    return None
                 if not self.is_token_expired(rdt):
                     return True
-            except requests.exceptions.ConnectionError:
-                return None
-            except requests.exceptions.Timeout:
-                return None
-            _LOGGER.debug('Xiaomi auth probe failed; attempting relogin')
+                _LOGGER.debug('Xiaomi auth probe reported an expired session')
 
-        cb = None
-        if self.hass_entry is not None and hasattr(self.hass_entry, 'async_auth_failed'):
-            cb = self.hass_entry.async_auth_failed
-
-        nid = f'xiaomi-miot-auth-warning-{self.user_id}'
-        need_verify = None
-        try:
-            if await self.async_relogin():
-                if cb is not None:
-                    return True
-                persistent_notification.dismiss(self.hass, nid)
+            # A passToken refresh is deliberately attempted before submitting
+            # the password. ``None`` means transport trouble and must not turn
+            # into a reauth prompt; ``False`` is an explicit credential failure.
+            refresh_result = False
+            if allow_refresh and self.sid == CloudSid.XIAOMIIO:
+                try:
+                    refresh_result = await self.async_refresh_with_pass_token(
+                        observed_token=observed_token,
+                    )
+                except (
+                    requests.exceptions.RequestException,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                    OSError,
+                ):
+                    return None
+                except Exception:
+                    _LOGGER.debug('Xiaomi passToken refresh raised unexpectedly', exc_info=True)
+                    return None
+            if refresh_result is True:
+                self.attrs.pop('last_relogin_time', None)
+                if self.hass_entry is None:
+                    nid = f'xiaomi-miot-auth-warning-{self.user_id}'
+                    persistent_notification.dismiss(self.hass, nid)
                 return True
-        except MiCloudNeedVerify as exc:
-            need_verify = exc
+            if refresh_result is None:
+                return None
 
-        if cb is not None:
-            await cb(CloudSid.XIAOMIIO if self.sid == 'xiaomiio' else CloudSid.MICOAPI)
+            cb = None
+            if self.hass_entry is not None and hasattr(self.hass_entry, 'async_auth_failed'):
+                cb = self.hass_entry.async_auth_failed
+
+            nid = f'xiaomi-miot-auth-warning-{self.user_id}'
+            need_verify = None
+            auth_error = None
+            now = int(time.time())
+            last_relogin = self.attrs.get('last_relogin_time', 0)
+            if now - last_relogin > 600:
+                self.attrs['last_relogin_time'] = now
+                try:
+                    if await self.async_relogin():
+                        self.attrs.pop('last_relogin_time', None)
+                        if cb is not None:
+                            return True
+                        persistent_notification.dismiss(self.hass, nid)
+                        return True
+                except MiCloudNeedVerify as exc:
+                    need_verify = exc
+                except MiCloudAuthenticationError as exc:
+                    if not notify:
+                        raise
+                    auth_error = exc
+                except (
+                    requests.exceptions.RequestException,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                ):
+                    self.attrs.pop('last_relogin_time', None)
+                    return None
+            else:
+                _LOGGER.debug('Xiaomi auth recovery suppressed for 600 seconds')
+
+            if cb is not None:
+                await cb(CloudSid.XIAOMIIO if self.sid == 'xiaomiio' else CloudSid.MICOAPI)
+                return False
+
+            if notify:
+                lnk = f'/config/integrations/integration/{DOMAIN}'
+                persistent_notification.create(
+                    self.hass,
+                    f'Xiaomi account: {self.user_id} auth failed, '
+                    f'Your Xiaomi account login status has expired, Please login again through [integrated configuration]({lnk}).\n'
+                    f'你的小米账号登陆状态已失效，但本次需要手动验证，请通过[集成配置]({lnk})重新登陆。',
+                    'Xiaomi Miot Warning',
+                    nid,
+                )
+            elif need_verify:
+                raise need_verify
+            else:
+                _LOGGER.warning(
+                    'Retry login xiaomi account failed: %s (%s)',
+                    self.username,
+                    type(auth_error).__name__ if auth_error else 'rejected',
+                )
             return False
-
-        if notify:
-            lnk = f'/config/integrations/integration/{DOMAIN}'
-            persistent_notification.create(
-                self.hass,
-                f'Xiaomi account: {self.user_id} auth failed, '
-                f'Your Xiaomi account login status has expired, Please login again through [integrated configuration]({lnk}).\n'
-                f'你的小米账号登陆状态已失效，但本次需要手动验证，请通过[集成配置]({lnk})重新登陆。',
-                'Xiaomi Miot Warning',
-                nid,
-            )
-        elif need_verify:
-            raise need_verify
-        else:
-            _LOGGER.warning('Retry login xiaomi account failed: %s', self.username)
-        return False
 
     async def async_check_micoapi_auth(self) -> bool | None:
         if self.sid != CloudSid.MICOAPI:
@@ -317,19 +479,49 @@ class MiotCloud(micloud.MiCloud):
         return await _typed_login_via_attempt()
 
     def is_token_expired(self, data: dict):
+        if not isinstance(data, dict):
+            return False
         eno = data.get('code', 0)
         msg = data.get('message', '')
-        if eno in [2, 3]:
+        if str(eno) in ('2', '3'):
             return True
-        elif 'auth err' in msg:
+        msg = str(msg)
+        if 'auth err' in msg.lower():
             return True
-        elif msg in ['invalid signature', 'SERVICETOKEN_EXPIRED']:
+        if msg.lower() in ['invalid signature', 'servicetoken_expired']:
             return True
         return False
 
     async def async_request_api(self, api, data, method='POST', crypt=True, debug=True, **kwargs):
+        auth_retry = kwargs.pop('_auth_retry', True)
+        auth_reauth = kwargs.pop('_auth_reauth', auth_retry)
+        auth_retry_count = kwargs.pop('_auth_retry_count', 0)
+        observed_token = self.service_token
         if not self.service_token:
-            await self.async_login()
+            if not auth_retry:
+                return None
+            if self.sid == CloudSid.XIAOMIIO:
+                try:
+                    refresh_result = await self.async_refresh_with_pass_token()
+                except (
+                    requests.exceptions.RequestException,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                    OSError,
+                ):
+                    return None
+                except Exception:
+                    _LOGGER.debug(
+                        'Xiaomi passToken refresh failed before API request',
+                        exc_info=True,
+                    )
+                    return None
+            else:
+                refresh_result = False
+            if refresh_result is None:
+                return None
+            if refresh_result is not True and not await self.async_login():
+                return None
 
         params = {}
         if data is not None:
@@ -351,8 +543,9 @@ class MiotCloud(micloud.MiCloud):
             rdt = json.loads(rsp)
             if debug:
                 _LOGGER.debug(
-                    'Request miot api: %s %s result: %s',
-                    api, data, rsp,
+                    'Request miot api path=%s code=%s',
+                    self._safe_path(api),
+                    rdt.get('code') if isinstance(rdt, dict) else None,
                 )
             self.attrs['timeouts'] = 0
         except asyncio.TimeoutError as exc:
@@ -361,20 +554,128 @@ class MiotCloud(micloud.MiCloud):
             self.attrs.setdefault('timeouts', 0)
             self.attrs['timeouts'] += 1
             if 5 < self.attrs['timeouts'] <= 10:
-                _LOGGER.error('Request xiaomi api: %s %s timeout, exception: %s', api, data or {}, exc)
+                _LOGGER.error(
+                    'Request xiaomi api path=%s timed out: %s',
+                    self._safe_path(api),
+                    type(exc).__name__,
+                )
             elif self.attrs['timeouts'] <= 5:
-                _LOGGER.warning('Request xiaomi api: %s timeout (%s times)', api, self.attrs['timeouts'])
+                _LOGGER.warning(
+                    'Request xiaomi api path=%s timeout (%s times)',
+                    self._safe_path(api),
+                    self.attrs['timeouts'],
+                )
+            return None
+        except (aiohttp.ClientError, requests.exceptions.RequestException, OSError) as exc:
+            _LOGGER.debug(
+                'Request xiaomi api path=%s failed due to transport error: %s',
+                self._safe_path(api),
+                type(exc).__name__,
+            )
             return None
         except (TypeError, ValueError) as exc:
             rdt = None
             err = exc
-        code = rdt.get('code') if rdt else None
-        if code == 3:
-            self._logout()
-            _LOGGER.warning('Unauthorized while request to %s, response: %s, logged out.', api, rsp)
+        code = rdt.get('code') if isinstance(rdt, dict) else None
+
+        if (
+            auth_retry
+            and self.sid == CloudSid.XIAOMIIO
+            and self.is_token_expired(rdt)
+        ):
+            try:
+                refresh_result = await self.async_refresh_with_pass_token(
+                    observed_token=observed_token,
+                )
+            except (
+                requests.exceptions.RequestException,
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                OSError,
+            ):
+                refresh_result = None
+            except Exception:
+                _LOGGER.debug('Xiaomi passToken refresh failed during API retry', exc_info=True)
+                refresh_result = None
+            if refresh_result is True:
+                return await self.async_request_api(
+                    api,
+                    data,
+                    method=method,
+                    crypt=crypt,
+                    debug=debug,
+                    _auth_retry=False,
+                    _auth_reauth=True,
+                    _auth_retry_count=auth_retry_count + 1,
+                    raise_timeout=raise_timeout,
+                    raw=raw,
+                    **kwargs,
+                )
+            if refresh_result is None:
+                # A transient account/network failure must not discard a
+                # session which may still be usable.
+                return rdt
+
+        message = str(rdt.get('message', '')).lower() if isinstance(rdt, dict) else ''
+        auth_error = (
+            str(code) in ('2', '3')
+            or 'auth err' in message
+            or message in ('invalid signature', 'servicetoken_expired')
+        )
+        if auth_error:
+            if auth_reauth and self.sid == CloudSid.XIAOMIIO:
+                try:
+                    recovered = await self.async_check_auth(
+                        notify=True,
+                        force=True,
+                        allow_refresh=False,
+                        observed_token=observed_token,
+                    )
+                except (
+                    requests.exceptions.RequestException,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                ):
+                    recovered = None
+                if recovered is True and auth_retry_count == 0:
+                    return await self.async_request_api(
+                        api,
+                        data,
+                        method=method,
+                        crypt=crypt,
+                        debug=debug,
+                        _auth_retry=False,
+                        _auth_reauth=False,
+                        _auth_retry_count=auth_retry_count + 1,
+                        raise_timeout=raise_timeout,
+                        raw=raw,
+                        **kwargs,
+                    )
+                if recovered is None:
+                    return rdt
+            if self.sid != CloudSid.XIAOMIIO and str(code) == '3':
+                self._logout()
+                _LOGGER.warning(
+                    'Unauthorized while request to %s; logged out.',
+                    self._safe_path(api),
+                )
+            elif self.sid == CloudSid.XIAOMIIO and (
+                auth_reauth or auth_retry_count > 0
+            ):
+                self._logout()
+                _LOGGER.warning(
+                    'Unauthorized while request to %s; logged out.',
+                    self._safe_path(api),
+                )
+            return rdt
         elif code or not rdt:
             fun = _LOGGER.info if rdt else _LOGGER.warning
-            fun('Request xiaomi api: %s %s failed, response: %s', api, data, rsp, exc_info=err)
+            fun(
+                'Request xiaomi api path=%s failed (code=%s)',
+                self._safe_path(api),
+                code,
+                exc_info=err,
+            )
         return rdt
 
     async def async_get_device(self, mac=None, host=None):
@@ -398,7 +699,11 @@ class MiotCloud(micloud.MiCloud):
         result = rdt.get('result')
         if result:
             return result['list']
-        _LOGGER.warning('Got xiaomi devices for %s failed: %s', self.username, rdt)
+        _LOGGER.warning(
+            'Got xiaomi devices for %s failed (code=%s)',
+            self.username,
+            rdt.get('code') if isinstance(rdt, dict) else None,
+        )
         return None
 
     async def get_all_devices(self, homes=None):
@@ -426,7 +731,11 @@ class MiotCloud(micloud.MiCloud):
                 }, debug=False, timeout=20) or {}
                 result = rdt.get('result') or {}
                 if not result:
-                    _LOGGER.warning('Got xiaomi devices for %s failed: %s', self.username, rdt)
+                    _LOGGER.warning(
+                        'Got xiaomi devices for %s failed (code=%s)',
+                        self.username,
+                        rdt.get('code') if isinstance(rdt, dict) else None,
+                    )
                 for d in result.get('device_info') or []:
                     did = d.get('did')
                     devices.setdefault(did, {}).update(d)
@@ -446,7 +755,11 @@ class MiotCloud(micloud.MiCloud):
         }, debug=False, timeout=60) or {}
         result = rdt.get('result') or {}
         if not result:
-            _LOGGER.warning('Got xiaomi home devices for %s failed: %s', self.username, rdt)
+            _LOGGER.warning(
+                'Got xiaomi home devices for %s failed (code=%s)',
+                self.username,
+                rdt.get('code') if isinstance(rdt, dict) else None,
+            )
         devices = result.setdefault('devices', {})
         for h in result.get('homelist', []):
             for r in h.get('roomlist', []):
@@ -498,7 +811,11 @@ class MiotCloud(micloud.MiCloud):
                 if not cds:
                     raise exc
                 dvs = cds
-                _LOGGER.warning('Get xiaomi devices filed: %s, use cached %s devices.', exc, len(cds))
+                _LOGGER.warning(
+                    'Get xiaomi devices failed (%s), use cached %s devices.',
+                    type(exc).__name__,
+                    len(cds),
+                )
         if return_all:
             return dat
         return dvs
@@ -572,6 +889,10 @@ class MiotCloud(micloud.MiCloud):
         if ret:
             await self.async_stored_auth(save=True)
             self.login_times = 0
+            self.attrs.pop('last_relogin_time', None)
+            self._last_refresh_at = 0
+            self._last_refresh_result = None
+            self._last_refresh_persisted = False
         return ret
 
     async def async_login(self, login_data=None):
@@ -654,7 +975,7 @@ class MiotCloud(micloud.MiCloud):
             self.user_id = auth.get('userId', self.user_id)
             self.cuser_id = auth.get('cUserId', self.cuser_id)
             self.ssecurity = auth.get('ssecurity', self.ssecurity)
-            self.pass_token = auth.get('passToken', self.pass_token)
+            self._capture_pass_token(auth.get('passToken'))
             self.async_session = None
         return auth
 
@@ -690,7 +1011,7 @@ class MiotCloud(micloud.MiCloud):
             self.user_id = str(auth.get('userId', ''))
             self.cuser_id = auth.get('cUserId')
             self.ssecurity = auth.get('ssecurity')
-            self.pass_token = auth.get('passToken')
+            self._capture_pass_token(auth.get('passToken'))
             if self.sid != 'xiaomiio':
                 sign = f'nonce={auth.get("nonce")}&{auth.get("ssecurity")}'
                 sign = hashlib.sha1(sign.encode()).digest()
@@ -754,12 +1075,13 @@ class MiotCloud(micloud.MiCloud):
         if not response:
             return False
         cookies = response.cookies
-        service_token = cookies.get('serviceToken')
+        service_token = self._cookie_value(cookies, 'serviceToken')
         if not service_token:
             return False
         self.service_token = service_token
-        self.user_id = cookies.get('userId', self.user_id)
-        self.cuser_id = cookies.get('cUserId', self.cuser_id)
+        self.user_id = self._cookie_value(cookies, 'userId') or self.user_id
+        self.cuser_id = self._cookie_value(cookies, 'cUserId') or self.cuser_id
+        self._capture_pass_token(cookies=cookies)
         self.async_session = None
         return True
 
@@ -781,11 +1103,12 @@ class MiotCloud(micloud.MiCloud):
         self.session.headers.update({'content-type': 'application/x-www-form-urlencoded'})
         response = self.account_get(location, response=True)
         cookies = response.cookies
-        service_token = cookies.get('serviceToken')
+        service_token = self._cookie_value(cookies, 'serviceToken')
         if service_token:
             self.service_token = service_token
-            self.user_id = cookies.get('userId', self.user_id)
-            self.cuser_id = cookies.get('cUserId', self.cuser_id)
+            self.user_id = self._cookie_value(cookies, 'userId') or self.user_id
+            self.cuser_id = self._cookie_value(cookies, 'cUserId') or self.cuser_id
+            self._capture_pass_token(cookies=cookies)
             self.async_session = None
             return response
         is_sts = (
@@ -987,8 +1310,9 @@ class MiotCloud(micloud.MiCloud):
                 'code': resp.status_code,
                 'response': resp.text,
             }
-        cookies = resp.cookies.get_dict()
+        cookies = self._cookie_dict(resp.cookies)
         self.cookies.update(cookies)
+        self._capture_pass_token(cookies=resp.cookies)
         _LOGGER.debug('Xiaomi account request %s %s: code=%s',
                       method, parse.urlsplit(url).path, data.get('code'))
         if response:
@@ -1010,6 +1334,235 @@ class MiotCloud(micloud.MiCloud):
             'device_id': self.client_id,
         }
 
+    def to_auth_config(self):
+        """Return the persisted authentication state, including passToken."""
+        config = self.to_config()
+        if self.sid == CloudSid.XIAOMIIO and self.pass_token:
+            config[CONF_PASS_TOKEN] = self.pass_token
+        return config
+
+    def _refresh_with_pass_token(self):
+        """Renew the xiaomiio service session without submitting a password.
+
+        The return value distinguishes a temporary transport failure (``None``)
+        from a rejected or unavailable passToken (``False``).
+        """
+        if self.sid != CloudSid.XIAOMIIO:
+            return False
+        if not self.user_id or not self.pass_token:
+            return False
+
+        session = requests.Session()
+        committed = False
+        try:
+            session.headers.update({
+                'User-Agent': self.useragent,
+                'content-type': 'application/x-www-form-urlencoded',
+            })
+            initial_cookies = {
+                'sdkVersion': '3.8.6',
+                'deviceId': self.client_id,
+                'userId': str(self.user_id),
+                'passToken': self.pass_token,
+            }
+            if hasattr(session.cookies, 'set'):
+                for name, value in initial_cookies.items():
+                    session.cookies.set(name, value, domain='xiaomi.com')
+            else:
+                session.cookies.update(initial_cookies)
+            try:
+                response = session.get(
+                    f'{ACCOUNT_BASE}/pass/serviceLogin',
+                    params={'sid': CloudSid.XIAOMIIO.value, '_json': 'true'},
+                    headers={'User-Agent': self.useragent},
+                    cookies={
+                        'userId': str(self.user_id),
+                        'passToken': self.pass_token,
+                    },
+                    timeout=self.http_timeout,
+                )
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                return None
+            except requests.exceptions.RequestException:
+                return None
+
+            if response.status_code >= 500 or response.status_code == 429:
+                return None
+            if response.status_code != 200:
+                return False if response.status_code in (401, 403) else None
+            try:
+                auth = self.json_decode(response.text) or {}
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(auth, dict):
+                return None
+            if auth.get('code', 0) not in (0, None, '0'):
+                return False
+            if auth.get('notificationUrl') or auth.get('captchaUrl'):
+                return False
+
+            ssecurity = auth.get('ssecurity')
+            location = auth.get('location')
+            if not isinstance(ssecurity, str) or not ssecurity.strip():
+                return None
+            if not isinstance(location, str) or not location.strip():
+                return None
+            ssecurity = ssecurity.strip()
+            location = location.strip()
+
+            pass_token = (
+                auth.get('passToken')
+                or self._cookie_value(response.cookies, 'passToken')
+                or self._cookie_value(session.cookies, 'passToken')
+                or self.pass_token
+            )
+            if not isinstance(pass_token, str) or not pass_token.strip():
+                return None
+            pass_token = pass_token.strip()
+
+            # A refreshed passToken may be returned in JSON rather than as a
+            # Set-Cookie header. Make it available to the location request too.
+            if hasattr(session.cookies, 'set'):
+                session.cookies.set('userId', str(self.user_id), domain='xiaomi.com')
+                session.cookies.set('passToken', pass_token, domain='xiaomi.com')
+            else:
+                session.cookies.update({
+                    'userId': str(self.user_id),
+                    'passToken': pass_token,
+                })
+
+            location = self._absolutize(location)
+            try:
+                sts_response = session.get(
+                    location,
+                    headers={'User-Agent': self.useragent},
+                    allow_redirects=True,
+                    timeout=self.http_timeout,
+                )
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                return None
+            except requests.exceptions.RequestException:
+                return None
+
+            if sts_response.status_code >= 500 or sts_response.status_code == 429:
+                return None
+            if sts_response.status_code != 200:
+                return False if sts_response.status_code in (401, 403) else None
+
+            service_token = (
+                self._cookie_value(response.cookies, 'serviceToken')
+                or self._cookie_value(sts_response.cookies, 'serviceToken')
+                or self._cookie_value(session.cookies, 'serviceToken')
+            )
+            if not isinstance(service_token, str) or not service_token.strip():
+                return None
+            service_token = service_token.strip()
+
+            user_id = (
+                auth.get('userId')
+                or self._cookie_value(response.cookies, 'userId')
+                or self._cookie_value(sts_response.cookies, 'userId')
+                or self._cookie_value(session.cookies, 'userId')
+                or self.user_id
+            )
+            if user_id is not None and str(user_id) != str(self.user_id):
+                return False
+
+            cuser_id = (
+                auth.get('cUserId')
+                or self._cookie_value(response.cookies, 'cUserId')
+                or self._cookie_value(sts_response.cookies, 'cUserId')
+                or self._cookie_value(session.cookies, 'cUserId')
+                or self.cuser_id
+            )
+
+            # Commit only after the complete candidate session is valid.
+            previous_session = getattr(self, 'session', None)
+            cookie_updates = {}
+            for source in (response.cookies, sts_response.cookies, session.cookies):
+                cookie_updates.update(self._cookie_dict(source))
+            self.session = session
+            self.cookies.update(cookie_updates)
+            self.user_id = str(user_id)
+            self.cuser_id = cuser_id
+            self.ssecurity = ssecurity
+            self.pass_token = pass_token
+            self.service_token = service_token
+            self.async_session = None
+            committed = True
+            if previous_session is not session:
+                try:
+                    previous_session.close()
+                except Exception:
+                    pass
+            return True
+        except Exception:
+            _LOGGER.debug('Xiaomi passToken refresh failed unexpectedly', exc_info=True)
+            return False
+        finally:
+            if not committed:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+
+    async def async_refresh_with_pass_token(self, observed_token=None, force=False):
+        """Try to renew xiaomiio credentials using the stored passToken."""
+        if self.sid != CloudSid.XIAOMIIO:
+            return False
+
+        lock = getattr(self, '_refresh_lock', None)
+        if lock is None:
+            lock = self._refresh_lock = asyncio.Lock()
+        async with lock:
+            if (
+                observed_token
+                and self.service_token
+                and self.service_token != observed_token
+            ):
+                return True
+
+            now = time.monotonic()
+            if (
+                not force
+                and self._last_refresh_at
+                and now - self._last_refresh_at < 600
+            ):
+                if self._last_refresh_result is True and not self._last_refresh_persisted:
+                    try:
+                        await self.async_stored_auth(save=True)
+                        self._last_refresh_persisted = True
+                    except Exception:
+                        _LOGGER.debug(
+                            'Failed to persist refreshed Xiaomi auth state',
+                            exc_info=True,
+                        )
+                return self._last_refresh_result
+
+            self._last_refresh_at = now
+            self._last_refresh_persisted = False
+            previous_async_session = self.async_session
+            result = await self.hass.async_add_executor_job(
+                self._refresh_with_pass_token,
+            )
+            self._last_refresh_result = result
+            if result is True:
+                if previous_async_session is not None and not getattr(
+                    previous_async_session, 'closed', True
+                ):
+                    try:
+                        await previous_async_session.close()
+                    except Exception:
+                        _LOGGER.debug('Failed to close expired Xiaomi API session', exc_info=True)
+                try:
+                    await self.async_stored_auth(save=True)
+                    self._last_refresh_persisted = True
+                except Exception:
+                    # The live session is still usable; the next successful
+                    # auth check will retry persistence.
+                    _LOGGER.warning('Failed to persist refreshed Xiaomi auth state')
+            return result
+
     @staticmethod
     async def from_token(hass, config: dict, login=None, *, hass_entry=None):
         mic = await hass.async_add_executor_job(
@@ -1022,6 +1575,7 @@ class MiotCloud(micloud.MiCloud):
             hass_entry,
         )
         mic.user_id = str(config.get('user_id') or '')
+        credentials_changed = False
         if a := hass.data[DOMAIN].get('sessions', {}).get(mic.unique_id):
             mic = copy(a)
             # A client's challenge and response cookies must not mutate its cache owner.
@@ -1029,16 +1583,63 @@ class MiotCloud(micloud.MiCloud):
             mic.cookies = copy(a.cookies)
             if hass_entry is not None:
                 mic.hass_entry = hass_entry
+            old_username = mic.username
+            old_password = mic.password
             mic.merger_config(config)
-        if not mic.service_token:
-            sdt = await mic.async_stored_auth(save=False)
-            config.update(sdt)
-            mic.service_token = config.get('service_token')
-            mic.ssecurity = config.get('ssecurity')
-            did = config.get('device_id') or ''
-            if did and len(did) <= 32:
-                mic.client_id = did
-                mic.useragent = UA % did
+            credentials_changed = (
+                old_username != mic.username or old_password != mic.password
+            )
+
+        # Store is the source of truth for rotating authentication fields. Do
+        # not mutate the ConfigEntry-derived dictionary: passToken must never
+        # be written back as an entry option and old callers may reuse it.
+        stored = await mic.async_stored_auth(save=False)
+        if not isinstance(stored, dict):
+            stored = {}
+        auth = dict(config)
+        if not credentials_changed:
+            for key in (
+                'user_id',
+                'service_token',
+                'ssecurity',
+                'device_id',
+            ):
+                value = stored.get(key)
+                if value not in (None, ''):
+                    auth[key] = value
+            if mic.sid == CloudSid.XIAOMIIO:
+                value = stored.get(CONF_PASS_TOKEN) or stored.get('passToken')
+                if value not in (None, ''):
+                    auth[CONF_PASS_TOKEN] = value
+
+        user_id = auth.get('user_id')
+        if user_id not in (None, ''):
+            mic.user_id = str(user_id)
+        previous_service_token = mic.service_token
+        previous_ssecurity = mic.ssecurity
+        service_token = auth.get('service_token')
+        if credentials_changed:
+            mic.service_token = service_token or None
+        elif service_token not in (None, ''):
+            mic.service_token = service_token
+        ssecurity = auth.get('ssecurity')
+        if credentials_changed:
+            mic.ssecurity = ssecurity or None
+        elif ssecurity not in (None, ''):
+            mic.ssecurity = ssecurity
+        if (
+            previous_service_token != mic.service_token
+            or previous_ssecurity != mic.ssecurity
+        ):
+            mic.async_session = None
+        if mic.sid == CloudSid.XIAOMIIO:
+            pass_token = auth.get(CONF_PASS_TOKEN) or auth.get('passToken')
+            if pass_token not in (None, ''):
+                mic.pass_token = pass_token
+        did = auth.get('device_id') or ''
+        if did and len(did) <= 32:
+            mic.client_id = did
+            mic.useragent = UA % did
         if login is None:
             if not mic.service_token:
                 login = True
@@ -1059,8 +1660,12 @@ class MiotCloud(micloud.MiCloud):
             self.async_session = None
             self.service_token = None
             self.ssecurity = None
+            self.pass_token = None
             self.cookies = {}
             self.attrs = {}
+            self._last_refresh_at = 0
+            self._last_refresh_result = None
+            self._last_refresh_persisted = False
         return self
 
     async def async_change_sid(self, sid: str, login=None):
@@ -1091,8 +1696,14 @@ class MiotCloud(micloud.MiCloud):
                 await store.async_remove()
             old = {}
         if save:
-            cfg = self.to_config()
+            cfg = self.to_auth_config()
             cfg.pop(CONF_PASSWORD, None)
+            if (
+                self.sid == CloudSid.XIAOMIIO
+                and not cfg.get(CONF_PASS_TOKEN)
+                and (old.get(CONF_PASS_TOKEN) or old.get('passToken'))
+            ):
+                cfg[CONF_PASS_TOKEN] = old.get(CONF_PASS_TOKEN) or old.get('passToken')
             if cfg.get('service_token') == old.get('service_token'):
                 cfg['update_at'] = old.get('update_at')
             else:
@@ -1152,11 +1763,26 @@ class MiotCloud(micloud.MiCloud):
                 'data': params['data'],
             }
             response = self.session.post(url, data=post_data, timeout=timeout)
+            if response.status_code == 401 and self.sid == CloudSid.XIAOMIIO:
+                return json.dumps({
+                    'code': 3,
+                    'message': 'SERVICETOKEN_EXPIRED',
+                })
+            if response.status_code >= 500 or response.status_code == 429:
+                return None
             return response.text
         except requests.exceptions.HTTPError as exc:
-            _LOGGER.error('Error while executing request to %s: %s', url, exc)
+            _LOGGER.error(
+                'Error while executing request to %s: %s',
+                self._safe_path(url),
+                type(exc).__name__,
+            )
         except MiCloudException as exc:
-            _LOGGER.error('Error while decrypting response of request to %s: %s', url, exc)
+            _LOGGER.error(
+                'Error while decrypting response of request to %s: %s',
+                self._safe_path(url),
+                type(exc).__name__,
+            )
 
     async def async_request_rc4_api(self, api, params: dict, method='POST', **kwargs):
         url = self.get_api_url(api)
@@ -1172,14 +1798,28 @@ class MiotCloud(micloud.MiCloud):
         else:
             response = await session.post(url, data=params, timeout=timeout, headers=headers)
         rsp = await response.text()
+        response_status = getattr(response, 'status', None)
+        if response_status == 401 and self.sid == CloudSid.XIAOMIIO:
+            return json.dumps({
+                'code': 3,
+                'message': 'SERVICETOKEN_EXPIRED',
+            })
+        if response_status == 429 or (
+            isinstance(response_status, int) and response_status >= 500
+        ):
+            return None
         if not rsp or 'error' in rsp or 'invalid' in rsp:
-            _LOGGER.warning('Error while executing request to %s: %s', url, rsp or response.status)
+            _LOGGER.warning(
+                'Error while executing request to %s (status=%s)',
+                self._safe_path(url),
+                getattr(response, 'status', None),
+            )
         elif 'message' not in rsp:
             try:
                 signed_nonce = self.signed_nonce(params['_nonce'])
                 rsp = MiotCloud.decrypt_data(signed_nonce, rsp)
             except ValueError:
-                _LOGGER.warning('Error while decrypting response of request to %s :%s', url, rsp)
+                _LOGGER.warning('Error while decrypting response of request to %s', self._safe_path(url))
         return rsp
 
     def request_raw(self, url, data=None, method='GET', **kwargs):
@@ -1190,15 +1830,30 @@ class MiotCloud(micloud.MiCloud):
         try:
             response = self.session.request(method, url, **kwargs)
             if response.status_code == 401:
+                if self.sid == CloudSid.XIAOMIIO:
+                    return json.dumps({
+                        'code': 3,
+                        'message': 'SERVICETOKEN_EXPIRED',
+                    })
                 self._logout()
-                _LOGGER.warning('Unauthorized while executing request to %s, logged out.', url)
+                _LOGGER.warning('Unauthorized while executing request to %s, logged out.', self._safe_path(url))
+            if response.status_code >= 500 or response.status_code == 429:
+                return None
             rsp = response.text
             if not rsp or 'error' in rsp or 'invalid' in rsp:
                 log = _LOGGER.info if 'remote/ubus' in url else _LOGGER.warning
-                log('Error while executing request to %s: %s', url, rsp or response.status_code)
+                log(
+                    'Error while executing request to %s (status=%s)',
+                    self._safe_path(url),
+                    response.status_code,
+                )
             return rsp
-        except requests.exceptions.HTTPError as exc:
-            _LOGGER.warning('Error while executing request to %s: %s', url, exc)
+        except requests.exceptions.RequestException as exc:
+            _LOGGER.warning(
+                'Error while executing request to %s: %s',
+                self._safe_path(url),
+                type(exc).__name__,
+            )
         return None
 
     def get_api_by_host(self, host, api=''):

@@ -222,13 +222,20 @@ async def async_setup(hass, hass_config: dict):
             cnt = len(hass.data[DOMAIN]['devices_by_mac'])
             _LOGGER.debug('Setup xiaomi cloud for user: %s, %s devices', config.get(CONF_USERNAME), cnt)
         except (MiCloudException, MiCloudAccessDenied) as exc:
-            _LOGGER.warning('Setup xiaomi cloud for user: %s failed: %s', config.get(CONF_USERNAME), exc)
+            _LOGGER.warning(
+                'Setup xiaomi cloud for user: %s failed (%s)',
+                config.get(CONF_USERNAME),
+                type(exc).__name__,
+            )
 
     await _handle_device_registry_event(hass)
     return True
 
 
 async def _setup_attempt_cleanup(hass, entry_id, hass_entry):
+    stop_monitor = getattr(hass_entry, 'stop_auth_monitor', None)
+    if stop_monitor is not None:
+        stop_monitor()
     runtime = hass.data.get(DOMAIN, {}).get(entry_id)
     alias = None
     if isinstance(runtime, dict):
@@ -259,10 +266,11 @@ async def async_setup_entry(hass: hass_core.HomeAssistant, config_entry: config_
         config['miot_local'] = True
         config[CONF_CONN_MODE] = 'local'
         hass.data[DOMAIN][entry_id] = config
-        _LOGGER.debug('Xiaomi Miot setup config entry: %s', {
-            'entry_id': entry_id,
-            'config': config,
-        })
+        _LOGGER.debug(
+            'Xiaomi Miot setup config entry: entry_id=%s local_device=%s',
+            entry_id,
+            bool(device),
+        )
 
     if not config_entry.update_listeners:
         config_entry.add_update_listener(async_update_options)
@@ -287,7 +295,11 @@ async def async_setup_xiaomi_cloud(hass: hass_core.HomeAssistant, config_entry: 
     except (MiCloudVerificationError, MiCloudStsUnauthorized) as exc:
         raise ConfigEntryAuthFailed('Xiaomi authentication failed for this account') from exc
     except Exception as exc:
-        _LOGGER.error('Setup xiaomi cloud for entry: %s failed: %s', entry_id, exc)
+        _LOGGER.error(
+            'Setup xiaomi cloud for entry: %s failed (%s)',
+            entry_id,
+            type(exc).__name__,
+        )
         return False
     if not isinstance(cloud, MiotCloud):
         return False
@@ -306,7 +318,11 @@ async def async_setup_xiaomi_cloud(hass: hass_core.HomeAssistant, config_entry: 
         hass_entry.cloud_devices = await hass_entry.get_cloud_devices()
         devices = hass_entry.cloud_devices or {}
     except (MiCloudException, MiCloudAccessDenied) as exc:
-        _LOGGER.error('Setup xiaomi cloud for user: %s failed: %s', username, exc)
+        _LOGGER.error(
+            'Setup xiaomi cloud for user: %s failed (%s)',
+            username,
+            type(exc).__name__,
+        )
         return False
     if not devices:
         _LOGGER.debug('No Xiaomi cloud devices matched the configured filters for %s', username)
@@ -339,8 +355,16 @@ async def async_setup_xiaomi_cloud(hass: hass_core.HomeAssistant, config_entry: 
             cfg['miot_local'] = True
             cfg['miot_cloud'] = False
         config['configs'].append(cfg)
-        _LOGGER.debug('Xiaomi cloud device: %s', {**cfg, CONF_TOKEN: '****'})
+        _LOGGER.debug(
+            'Xiaomi cloud device: model=%s did=%s conn_mode=%s',
+            device.info.model,
+            device.info.did,
+            conn,
+        )
     hass.data[DOMAIN][entry_id] = config
+    start_monitor = getattr(hass_entry, 'async_start_auth_monitor', None)
+    if start_monitor is not None:
+        await start_monitor()
     return True
 
 
@@ -355,7 +379,7 @@ async def async_setup_customizes(hass: hass_core.HomeAssistant, config_entry: co
             DEVICE_CUSTOMIZES.setdefault(m, {})
             DEVICE_CUSTOMIZES[m].update(cfg)
     if entry_data:
-        _LOGGER.info('Customizing via config flow: %s', entry_data)
+        _LOGGER.info('Customizing via config flow: %s', list(entry_data))
 
 
 async def async_update_options(hass: hass_core.HomeAssistant, config_entry: config_entries.ConfigEntry):
@@ -364,6 +388,8 @@ async def async_update_options(hass: hass_core.HomeAssistant, config_entry: conf
     entry.pop(CONF_PASSWORD, None)
     entry.pop('service_token', None)
     entry.pop('ssecurity', None)
+    entry.pop(CONF_PASS_TOKEN, None)
+    entry.pop('passToken', None)
     _LOGGER.debug('Xiaomi Miot update options: %s', entry)
     hass.data[DOMAIN]['sub_entities'] = {}
     await hass.config_entries.async_reload(config_entry.entry_id)
@@ -1056,7 +1082,7 @@ class MiotEntity(MiioEntity):
         if not isinstance(mic, MiotCloud):
             return None
         result = await mic.async_get_user_device_data(did, key, raw=True, **kwargs)
-        _LOGGER.info('%s: Xiaomi device data: %s', self.name_model, result)
+        _LOGGER.debug('%s: Xiaomi device data response received', self.name_model)
         return result
 
     async def async_get_bindkey(self, did=None):
@@ -1064,7 +1090,7 @@ class MiotEntity(MiioEntity):
         if not isinstance(mic, MiotCloud):
             return None
         result = await mic.async_get_beaconkey(did or self.miot_did)
-        _LOGGER.info('%s: Xiaomi device bindkey/beaconkey: %s', self.name_model, result)
+        _LOGGER.debug('%s: Xiaomi device bindkey/beaconkey response received', self.name_model)
         return result
 
 

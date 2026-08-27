@@ -18,6 +18,7 @@ CONF_XIAOMI_CLOUD = 'xiaomi_cloud'
 CONF_SERVER_COUNTRY = 'server_country'
 CONF_CONN_MODE = 'conn_mode'
 CONF_CONFIG_VERSION = 'config_version'
+CONF_PASS_TOKEN = 'pass_token'
 
 DEFAULT_CONN_MODE = 'cloud'
 

@@ -1,11 +1,13 @@
 import asyncio
 import logging
+from datetime import timedelta
 from typing import TYPE_CHECKING, Optional
 
 from homeassistant.const import CONF_USERNAME
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 
 from .const import SUPPORTED_DOMAINS
 from .xiaomi_cloud import REAUTH_SIDS, CloudSid, MiotCloud
@@ -14,6 +16,7 @@ if TYPE_CHECKING:
     from .device import Device
 
 _LOGGER = logging.getLogger(__name__)
+AUTH_CHECK_INTERVAL = timedelta(days=1)
 
 CLOUD_DEVICES_REFRESH_INTERVAL = 300
 
@@ -34,6 +37,7 @@ class HassEntry:
         self.cloud_devices = None
         self._cloud_devices_lock = asyncio.Lock()
         self._cloud_devices_updated = 0.0
+        self._auth_check_unsub = None
 
     @staticmethod
     def init(hass: HomeAssistant, entry: ConfigEntry):
@@ -53,11 +57,42 @@ class HassEntry:
             )
         )
         if ret:
+            self.stop_auth_monitor()
             for device in self.devices.values():
                 await device.async_unload()
             self.clouds.clear()
             HassEntry.ALL.pop(self.entry.entry_id, None)
         return ret
+
+    async def async_start_auth_monitor(self):
+        """Schedule one daily authentication probe for this config entry."""
+        if self._auth_check_unsub is not None:
+            return
+        if not isinstance(self.cloud, MiotCloud) or self.cloud.sid != CloudSid.XIAOMIIO:
+            return
+        self._auth_check_unsub = async_track_time_interval(
+            self.hass,
+            self._async_auth_check,
+            AUTH_CHECK_INTERVAL,
+        )
+
+    def stop_auth_monitor(self):
+        """Cancel the entry-level authentication probe."""
+        if self._auth_check_unsub is not None:
+            self._auth_check_unsub()
+            self._auth_check_unsub = None
+
+    async def _async_auth_check(self, _now):
+        cloud = self.cloud
+        if not isinstance(cloud, MiotCloud) or cloud.sid != CloudSid.XIAOMIIO:
+            return
+        try:
+            result = await cloud.async_check_auth(notify=False)
+        except Exception:
+            _LOGGER.debug('Daily Xiaomi auth probe failed', exc_info=True)
+            return
+        if result is None:
+            _LOGGER.debug('Daily Xiaomi auth probe deferred due to a transport failure')
 
     def __getattr__(self, item):
         return getattr(self.entry, item)

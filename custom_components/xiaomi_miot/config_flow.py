@@ -40,7 +40,13 @@ from .core.utils import (
     in_china,
     async_analytics_track_event,
 )
-from .core.const import SUPPORTED_DOMAINS, CLOUD_SERVERS, CONF_XIAOMI_CLOUD, HA_VERSION
+from .core.const import (
+    SUPPORTED_DOMAINS,
+    CLOUD_SERVERS,
+    CONF_PASS_TOKEN,
+    CONF_XIAOMI_CLOUD,
+    HA_VERSION,
+)
 from .core.device import MiioInfo
 from .core.miot_spec import MiotSpec
 from .core.mini_miio import AsyncMiIO
@@ -83,9 +89,22 @@ async def check_miio_device(hass, user_input, errors):
         device = None
         info = None
         errors['base'] = 'cannot_connect'
+    safe_input = dict(user_input)
+    for key in (
+        CONF_PASSWORD,
+        CONF_TOKEN,
+        CONF_PASS_TOKEN,
+        'passToken',
+        'service_token',
+        'serviceToken',
+        'ssecurity',
+        'cookies',
+    ):
+        if key in safe_input:
+            safe_input[key] = '*'
     _LOGGER.debug('Xiaomi Miot config flow: %s', {
-        'user_input': user_input,
-        'miio_info': info,
+        'user_input': safe_input,
+        'miio_info_received': info is not None,
         'errors': errors,
     })
     model = ''
@@ -439,6 +458,8 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
                 'filter_models': self.filter_models,
                 CONF_CONFIG_VERSION: ENTRY_VERSION,
             })
+            self.config_data.pop(CONF_PASS_TOKEN, None)
+            self.config_data.pop('passToken', None)
             _LOGGER.debug('Xiaomi cloud setup completed with %s devices', len(self.devices or []))
             return self.async_create_entry(
                 title=f"Xiaomi: {self.config_data.get('user_id')}",
@@ -803,6 +824,8 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         self._invalidate_session_for(candidate)
         entry = self._reauth.entry
         new_data = dict(entry.data)
+        new_data.pop(CONF_PASS_TOKEN, None)
+        new_data.pop('passToken', None)
         new_data[CONF_PASSWORD] = candidate.password
         if self._reauth.sid == CloudSid.XIAOMIIO:
             new_data['service_token'] = candidate.service_token
@@ -1184,6 +1207,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow, BaseFlowHandler):
             })
             self.config_data.pop('filtering', None)
             self.config_data.pop('verify_ticket', None)
+            self.config_data.pop(CONF_PASS_TOKEN, None)
+            self.config_data.pop('passToken', None)
             if self.filter_models:
                 self.config_data.pop('filter_did', None)
                 self.config_data.pop('did_list', None)
