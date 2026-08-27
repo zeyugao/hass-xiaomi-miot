@@ -1362,23 +1362,18 @@ class MiotCloud(micloud.MiCloud):
             initial_cookies = {
                 'sdkVersion': '3.8.6',
                 'deviceId': self.client_id,
+            }
+            login_cookies = {
+                **initial_cookies,
                 'userId': str(self.user_id),
                 'passToken': self.pass_token,
             }
-            if hasattr(session.cookies, 'set'):
-                for name, value in initial_cookies.items():
-                    session.cookies.set(name, value, domain='xiaomi.com')
-            else:
-                session.cookies.update(initial_cookies)
             try:
                 response = session.get(
                     f'{ACCOUNT_BASE}/pass/serviceLogin',
                     params={'sid': CloudSid.XIAOMIIO.value, '_json': 'true'},
                     headers={'User-Agent': self.useragent},
-                    cookies={
-                        'userId': str(self.user_id),
-                        'passToken': self.pass_token,
-                    },
+                    cookies=login_cookies,
                     timeout=self.http_timeout,
                 )
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
@@ -1423,8 +1418,12 @@ class MiotCloud(micloud.MiCloud):
             # A refreshed passToken may be returned in JSON rather than as a
             # Set-Cookie header. Make it available to the location request too.
             if hasattr(session.cookies, 'set'):
-                session.cookies.set('userId', str(self.user_id), domain='xiaomi.com')
-                session.cookies.set('passToken', pass_token, domain='xiaomi.com')
+                for name, value in {
+                    **initial_cookies,
+                    'userId': str(self.user_id),
+                    'passToken': pass_token,
+                }.items():
+                    session.cookies.set(name, value, domain='xiaomi.com')
             else:
                 session.cookies.update({
                     'userId': str(self.user_id),
@@ -1523,12 +1522,15 @@ class MiotCloud(micloud.MiCloud):
                 return True
 
             now = time.monotonic()
+            last_refresh_at = getattr(self, '_last_refresh_at', 0)
+            last_refresh_result = getattr(self, '_last_refresh_result', None)
+            last_refresh_persisted = getattr(self, '_last_refresh_persisted', False)
             if (
                 not force
-                and self._last_refresh_at
-                and now - self._last_refresh_at < 600
+                and last_refresh_at
+                and now - last_refresh_at < 600
             ):
-                if self._last_refresh_result is True and not self._last_refresh_persisted:
+                if last_refresh_result is True and not last_refresh_persisted:
                     try:
                         await self.async_stored_auth(save=True)
                         self._last_refresh_persisted = True
@@ -1537,7 +1539,7 @@ class MiotCloud(micloud.MiCloud):
                             'Failed to persist refreshed Xiaomi auth state',
                             exc_info=True,
                         )
-                return self._last_refresh_result
+                return last_refresh_result
 
             self._last_refresh_at = now
             self._last_refresh_persisted = False

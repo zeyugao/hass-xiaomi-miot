@@ -101,6 +101,12 @@ async def test_refresh_updates_all_fields_and_reads_cookie_pass_token(hass):
     assert cloud.user_id == '123'
     assert cloud.session is session
     assert session.calls[0][1]['params'] == {'sid': 'xiaomiio', '_json': 'true'}
+    assert session.calls[0][1]['cookies'] == {
+        'sdkVersion': '3.8.6',
+        'deviceId': 'DEVICE',
+        'userId': '123',
+        'passToken': 'old-pass',
+    }
     assert session.calls[1][1]['allow_redirects'] is True
     assert session.closed is False
 
