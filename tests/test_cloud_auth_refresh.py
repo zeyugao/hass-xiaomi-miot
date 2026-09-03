@@ -33,12 +33,14 @@ class _CookieJar(dict):
 
 
 class _Response:
-    def __init__(self, text='', cookies=None, status_code=200):
+    def __init__(self, text='', cookies=None, status_code=200, headers=None, history=None):
         self.text = text
         self.cookies = _CookieJar(cookies or {})
         self.status_code = status_code
         self.reason = 'OK'
         self.url = ''
+        self.headers = headers or {}
+        self.history = history or []
 
 
 class _Session:
@@ -203,6 +205,138 @@ async def test_pass_token_capture_scans_cookie_domains(hass):
     jar.set('passToken', 'domain-pass', domain='account.xiaomi.com', path='/')
 
     assert cloud._capture_pass_token(cookies=jar) == 'domain-pass'
+
+
+async def test_account_post_captures_json_pass_token_without_cookie(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass)
+
+    class _AccountSession:
+        def request(self, method, url, **kwargs):
+            return _Response(
+                json.dumps({
+                    'code': 0,
+                    'passToken': 'json-pass',
+                    'serviceToken': 'service',
+                }),
+                {'serviceToken': 'service'},
+            )
+
+    cloud.session = _AccountSession()
+
+    cloud.account_post('/identity/auth/verifyEmail')
+
+    assert cloud.pass_token == 'json-pass'
+
+
+async def test_account_response_result_text_is_not_a_pass_token(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass)
+
+    cloud._capture_pass_token(value={
+        'code': 0,
+        'result': 'ok',
+        'message': 'success',
+    })
+
+    assert cloud.pass_token is None
+
+
+async def test_finalize_login_response_captures_json_pass_token(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass)
+    response = _Response(
+        json.dumps({
+            'passToken': 'json-pass',
+            'serviceToken': 'service',
+            'userId': '123',
+        }),
+        {'serviceToken': 'service'},
+    )
+
+    assert cloud._finalize_login_response(response) is True
+    assert cloud.pass_token == 'json-pass'
+    assert cloud.service_token == 'service'
+
+
+async def test_finalize_login_response_reads_session_cookies(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass)
+    cloud.session = SimpleNamespace(
+        cookies=_CookieJar({
+            'serviceToken': 'session-service',
+            'passToken': 'session-pass',
+        }),
+    )
+    response = _Response('', {})
+
+    assert cloud._finalize_login_response(response) is True
+    assert cloud.service_token == 'session-service'
+    assert cloud.pass_token == 'session-pass'
+
+
+async def test_finalize_login_response_reads_redirect_history(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass)
+    history = _Response(
+        cookies={'passToken': 'history-pass'},
+        headers={
+            'extension-pragma': json.dumps({'ssecurity': 'history-security'}),
+        },
+    )
+    response = _Response(
+        cookies={'serviceToken': 'history-service'},
+        history=[history],
+    )
+
+    assert cloud._finalize_login_response(response) is True
+    assert cloud.pass_token == 'history-pass'
+    assert cloud.ssecurity == 'history-security'
+
+
+async def test_verified_login_follows_embedded_sts_url(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass)
+    cloud.session = SimpleNamespace(cookies=_CookieJar({'passToken': 'session-pass'}))
+    response = _Response(
+        '<html>https://sts.api.io.mi.com/sts?sid=xiaomiio</html>',
+    )
+    sts_response = _Response(cookies={'serviceToken': 'session-service'})
+    calls = []
+
+    def _account_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return sts_response
+
+    cloud.account_get = _account_get
+
+    assert cloud._complete_verified_login(response) is True
+    assert cloud.service_token == 'session-service'
+    assert cloud.pass_token == 'session-pass'
+    assert calls == [
+        (
+            'https://sts.api.io.mi.com/sts?sid=xiaomiio',
+            {'allow_redirects': True, 'response': True},
+        ),
+    ]
+
+
+async def test_logout_clears_service_cookies_but_keeps_pass_token(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass)
+    cloud.service_token = 'service'
+    cloud.pass_token = 'pass'
+    cloud.cookies = {
+        'serviceToken': 'service',
+        'yetAnotherServiceToken': 'service',
+        'passToken': 'pass',
+    }
+
+    cloud._logout()
+
+    assert cloud.service_token is None
+    assert cloud.cookies == {'passToken': 'pass'}
+    assert cloud.pass_token == 'pass'
 
 
 async def test_async_refresh_is_single_flight_for_concurrent_requests(hass):

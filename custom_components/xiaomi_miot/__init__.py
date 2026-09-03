@@ -313,6 +313,13 @@ async def async_setup_xiaomi_cloud(hass: hass_core.HomeAssistant, config_entry: 
         return False
     if not ok:
         raise ConfigEntryAuthFailed('Xiaomi authentication failed for this account')
+    try:
+        await cloud._async_save_auth()
+    except Exception:
+        _LOGGER.warning(
+            'Failed to persist Xiaomi auth state for entry: %s',
+            entry_id,
+        )
     config[CONF_XIAOMI_CLOUD] = cloud
     try:
         hass_entry.cloud_devices = await hass_entry.get_cloud_devices()
@@ -410,6 +417,7 @@ def init_integration_data(hass):
     hass.data[DOMAIN].setdefault('entities', {})
     hass.data[DOMAIN].setdefault('accounts', {})
     hass.data[DOMAIN].setdefault('sessions', {})
+    hass.data[DOMAIN].setdefault('auth_locks', {})
     hass.data[DOMAIN].setdefault('miot_specs', {})
     hass.data[DOMAIN].setdefault('add_entities', {})
     hass.data[DOMAIN].setdefault('sub_entities', {})

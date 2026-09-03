@@ -462,7 +462,12 @@ async def test_persist_xiaomiio_updates_entry_invalidates_and_reloads(flow_cls):
         service_token="NEW",
         ssecurity="NEW",
         client_id="NEW",
-        async_stored_auth=AsyncMock(return_value={}),
+        async_stored_auth=AsyncMock(
+            side_effect=[
+                {"service_token": "NEW"},
+                {"service_token": "NEW"},
+            ],
+        ),
     )
     flow._candidate = candidate
 
@@ -474,7 +479,9 @@ async def test_persist_xiaomiio_updates_entry_invalidates_and_reloads(flow_cls):
     assert new_data["ssecurity"] == "NEW"
     assert new_data["device_id"] == "NEW"
     assert flow.hass.data["xiaomi_miot"]["sessions"] == {}
-    candidate.async_stored_auth.assert_awaited_once_with(save=True)
+    candidate.async_stored_auth.assert_any_await(save=True)
+    candidate.async_stored_auth.assert_any_await(save=False)
+    assert candidate.async_stored_auth.await_count == 2
     config_entries.async_schedule_reload.assert_called_once_with("eid")
     flow.async_abort.assert_called_once_with(reason="reauth_successful")
     assert out["reason"] == "reauth_successful"
@@ -522,7 +529,12 @@ async def test_persist_unchanged_with_listeners_skips_reload(flow_cls):
         service_token="SAME",
         ssecurity="SAME",
         client_id="same",
-        async_stored_auth=AsyncMock(return_value={}),
+        async_stored_auth=AsyncMock(
+            side_effect=[
+                {"service_token": "SAME"},
+                {"service_token": "SAME"},
+            ],
+        ),
     )
     flow._candidate = candidate
 
@@ -530,7 +542,9 @@ async def test_persist_unchanged_with_listeners_skips_reload(flow_cls):
 
     config_entries.async_update_entry.assert_not_called()
     config_entries.async_schedule_reload.assert_not_called()
-    candidate.async_stored_auth.assert_awaited_once_with(save=True)
+    candidate.async_stored_auth.assert_any_await(save=True)
+    candidate.async_stored_auth.assert_any_await(save=False)
+    assert candidate.async_stored_auth.await_count == 2
     flow.async_abort.assert_called_once_with(reason="reauth_successful")
     assert out["reason"] == "reauth_successful"
 
@@ -570,7 +584,12 @@ async def test_persist_micoapi_does_not_store_micoapi_tokens_in_entry(flow_cls):
         service_token="MICO_TKN",
         ssecurity="MICO_SEC",
         client_id="MICO_DEVICE",
-        async_stored_auth=AsyncMock(return_value={}),
+        async_stored_auth=AsyncMock(
+            side_effect=[
+                {"service_token": "MICO_TKN"},
+                {"service_token": "MICO_TKN"},
+            ],
+        ),
     )
     flow._candidate = candidate
 
@@ -582,7 +601,29 @@ async def test_persist_micoapi_does_not_store_micoapi_tokens_in_entry(flow_cls):
     assert new_data["ssecurity"] == "XIAOMIIO_SEC"
     assert "MICO_TKN" not in new_data.values()
     assert "MICO_SEC" not in new_data.values()
-    candidate.async_stored_auth.assert_awaited_once_with(save=True)
+    candidate.async_stored_auth.assert_any_await(save=True)
+    candidate.async_stored_auth.assert_any_await(save=False)
+    assert candidate.async_stored_auth.await_count == 2
+
+
+async def test_persist_cloud_auth_detects_lost_pass_token(flow_cls):
+    flow = flow_cls()
+    flow.hass = SimpleNamespace(
+        data={"xiaomi_miot": {"sessions": {}, "accounts": {}}},
+    )
+    candidate = SimpleNamespace(
+        sid="xiaomiio",
+        pass_token="live-pass",
+        async_stored_auth=AsyncMock(
+            side_effect=[
+                {"service_token": "SERVICE", "pass_token": "live-pass"},
+                {"service_token": "SERVICE"},
+            ],
+        ),
+    )
+
+    with pytest.raises(MiCloudException, match="lost passToken"):
+        await flow._persist_cloud_auth(candidate)
 
 
 async def test_persist_store_failure_returns_save_failed(flow_cls):

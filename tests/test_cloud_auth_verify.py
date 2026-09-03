@@ -59,6 +59,23 @@ async def test_verify_ticket_success_returns_data(hass):
     assert "identity_session" not in c.attrs
 
 
+async def test_verify_ticket_captures_json_pass_token(hass):
+    init_integration_data(hass)
+    c = _cloud(hass)
+    c.attrs["verify_url"] = "https://account.xiaomi.com/identity/authStart"
+    c.attrs["identity_session"] = "IS"
+    c.check_identity_list = lambda url, path="fe/service/identity/authStart": [4]
+    c.account_post = lambda *a, **k: {
+        "code": 0,
+        "location": "/x?userId=1",
+        "passToken": "verify-pass",
+    }
+
+    await hass.async_add_executor_job(c.verify_ticket, "TICKET")
+
+    assert c.pass_token == "verify-pass"
+
+
 async def test_verify_ticket_no_supported_method_raises_micloud(hass):
     init_integration_data(hass)
     c = _cloud(hass)

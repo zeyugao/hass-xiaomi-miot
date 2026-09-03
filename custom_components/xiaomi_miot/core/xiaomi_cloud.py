@@ -9,11 +9,13 @@ import random
 import base64
 import locale
 import hashlib
+import re
 import micloud
 import requests
 from copy import copy
 from datetime import datetime
 from functools import partial
+from html import unescape
 from typing import Optional
 from urllib import parse
 
@@ -169,6 +171,180 @@ class MiotCloud(micloud.MiCloud):
         return values
 
     @staticmethod
+    def _pass_token_from_value(value):
+        """Extract a passToken from an account response without logging it."""
+        if isinstance(value, dict):
+            for key in ('passToken', 'pass_token'):
+                token = value.get(key)
+                if isinstance(token, str) and token.strip():
+                    return token.strip()
+            for key in ('data', 'result'):
+                nested = value.get(key)
+                if isinstance(nested, (dict, list)):
+                    token = MiotCloud._pass_token_from_value(nested)
+                    if token:
+                        return token
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, (dict, list)):
+                    token = MiotCloud._pass_token_from_value(item)
+                    if token:
+                        return token
+        return None
+
+    @staticmethod
+    def _response_chain(response):
+        """Return redirect responses followed by the final response."""
+        if not response:
+            return ()
+        history = getattr(response, 'history', None) or ()
+        return (*history, response)
+
+    def _response_data(self, response):
+        """Decode a response body when it contains an account JSON object."""
+        try:
+            data = self.json_decode(getattr(response, 'text', '') or '') or {}
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _response_urls(self, response):
+        """Extract the small set of Xiaomi auth URLs used after 2FA."""
+        urls = []
+        data = self._response_data(response)
+        for value in (
+            data.get('location'),
+            data.get('url'),
+            data.get('redirect'),
+            data.get('next'),
+        ):
+            if isinstance(value, str) and value.strip():
+                urls.append(value.strip())
+        location = self._response_header(response, 'location')
+        if location:
+            urls.append(location.strip())
+        body = unescape(str(getattr(response, 'text', '') or ''))
+        urls.extend(
+            re.findall(
+                r"https?://(?:account\.xiaomi\.com|sts\.api\.io\.mi\.com)"
+                r"/(?:identity/result/check|pass2/confirmPhone|sts)"
+                r"(?:\?[^\"'<>\s]*)?",
+                body,
+            )
+        )
+        return urls
+
+    def _auth_url(self, value):
+        """Normalize and constrain a URL returned by Xiaomi's auth flow."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        value = unescape(value.strip()).replace('\\/', '/')
+        url = self._absolutize(value)
+        parsed = parse.urlparse(url)
+        if parsed.scheme not in ('http', 'https'):
+            return None
+        if parsed.hostname == 'account.xiaomi.com':
+            paths = (
+                '/identity/result/check',
+                '/pass2/confirmPhone',
+                '/pass/serviceLoginAuth2/end',
+            )
+            if not parsed.path.startswith(paths):
+                return None
+        elif parsed.hostname != 'sts.api.io.mi.com' or parsed.path != '/sts':
+            return None
+        return url
+
+    def _complete_verified_login(self, response):
+        """Follow Xiaomi's post-2FA chain until the STS cookie is available."""
+        current = response
+        visited = set()
+        for _ in range(6):
+            if self._finalize_login_response(current):
+                return True
+            candidates = []
+            if skip_url := self._extract_confirm_phone_skip_url(current):
+                candidates.append(skip_url)
+            candidates.extend(self._response_urls(current))
+            next_url = None
+            for candidate in candidates:
+                candidate = self._auth_url(candidate)
+                if candidate and candidate not in visited:
+                    next_url = candidate
+                    break
+            if not next_url:
+                return False
+            visited.add(next_url)
+            is_sts = parse.urlparse(next_url).hostname == 'sts.api.io.mi.com'
+            current = self.account_get(
+                next_url,
+                allow_redirects=is_sts,
+                response=True,
+            )
+        return False
+
+    @staticmethod
+    def _response_header(response, name):
+        headers = getattr(response, 'headers', None) or {}
+        try:
+            value = headers.get(name)
+            if value:
+                return value
+            for key, value in headers.items():
+                if str(key).lower() == name.lower() and value:
+                    return value
+        except Exception:
+            pass
+        return None
+
+    def _response_cookie_value(self, response, name):
+        """Find an auth cookie across redirects and all cookie domains."""
+        value = self._cookie_value(getattr(response, 'cookies', None), name)
+        if value:
+            return value
+        value = self._cookie_value(
+            getattr(getattr(self, 'session', None), 'cookies', None),
+            name,
+        )
+        if value:
+            return value
+        history = ()
+        if response:
+            history = getattr(response, 'history', None) or ()
+        for item in reversed(history):
+            value = self._cookie_value(getattr(item, 'cookies', None), name)
+            if value:
+                return value
+        return None
+
+    def _capture_response_auth(self, response):
+        """Capture passToken and ssecurity from a complete redirect chain."""
+        data = self._response_data(response)
+        ssecurity = data.get('ssecurity')
+        for item in self._response_chain(response):
+            item_data = self._response_data(item)
+            self._capture_pass_token(
+                value=item_data,
+                cookies=getattr(item, 'cookies', None),
+            )
+            if not ssecurity:
+                ssecurity = item_data.get('ssecurity')
+            if not ssecurity:
+                header = self._response_header(item, 'extension-pragma')
+                if header:
+                    try:
+                        header_data = self.json_decode(header) or {}
+                    except (TypeError, ValueError):
+                        header_data = {}
+                    if isinstance(header_data, dict):
+                        self._capture_pass_token(value=header_data)
+                        ssecurity = header_data.get('ssecurity')
+        self._capture_pass_token(
+            cookies=getattr(getattr(self, 'session', None), 'cookies', None),
+        )
+        return data, ssecurity
+
+    @staticmethod
     def _safe_path(value):
         """Return a URL/API path without query parameters or credentials."""
         text = str(value)
@@ -177,15 +353,32 @@ class MiotCloud(micloud.MiCloud):
 
     def _capture_pass_token(self, value=None, cookies=None):
         """Keep the account passToken when Xiaomi returns it in either place."""
-        value = value or self._cookie_value(cookies, 'passToken')
+        value = self._pass_token_from_value(value)
+        if not value:
+            value = self._cookie_value(cookies, 'passToken')
         if not value:
             session = getattr(self, 'session', None)
             value = self._cookie_value(getattr(session, 'cookies', None), 'passToken')
         if not value:
-            value = (getattr(self, 'cookies', None) or {}).get('passToken')
-        if value:
-            self.pass_token = value
+            value = self._cookie_value(getattr(self, 'cookies', None), 'passToken')
+        if isinstance(value, str) and value.strip():
+            self.pass_token = value.strip()
         return self.pass_token
+
+    def _login_lock(self):
+        """Serialize login attempts for one Xiaomi account and SID."""
+        data = self.hass.data.setdefault(DOMAIN, {})
+        locks = data.setdefault('auth_locks', {})
+        key = f'{self.username}|{self.default_server}|{self.sid}'
+        lock = locks.get(key)
+        if lock is None:
+            lock = locks[key] = asyncio.Lock()
+        return lock
+
+    async def _async_save_auth(self):
+        """Save rotating auth state while holding the account lock."""
+        async with self._login_lock():
+            return await self.async_stored_auth(save=True)
 
     async def async_get_properties_for_mapping(self, did, mapping: dict):
         pms = []
@@ -877,23 +1070,26 @@ class MiotCloud(micloud.MiCloud):
         return False
 
     async def async_login_attempt(self, login_data=None):
-        if self.login_times > 5:
-            await self.async_stored_auth(remove=True)
-        if self.login_times > 10:
-            raise MiCloudException(
-                'Too many failures when login to Xiaomi, '
-                'please reload/config xiaomi_miot component.'
-            )
-        self.login_times += 1
-        ret = await self.hass.async_add_executor_job(self._login_request, login_data)
-        if ret:
-            await self.async_stored_auth(save=True)
-            self.login_times = 0
-            self.attrs.pop('last_relogin_time', None)
-            self._last_refresh_at = 0
-            self._last_refresh_result = None
-            self._last_refresh_persisted = False
-        return ret
+        # A config-flow login and a background request can use different
+        # MiotCloud instances for the same account. Keep their Store writes
+        # and session transitions ordered, and never delete a valid Store just
+        # because an older instance has exhausted its retry budget.
+        async with self._login_lock():
+            if self.login_times > 10:
+                raise MiCloudException(
+                    'Too many failures when login to Xiaomi, '
+                    'please reload/config xiaomi_miot component.'
+                )
+            self.login_times += 1
+            ret = await self.hass.async_add_executor_job(self._login_request, login_data)
+            if ret:
+                await self.async_stored_auth(save=True)
+                self.login_times = 0
+                self.attrs.pop('last_relogin_time', None)
+                self._last_refresh_at = 0
+                self._last_refresh_result = None
+                self._last_refresh_persisted = False
+            return ret
 
     async def async_login(self, login_data=None):
         ret = await self.async_login_attempt(login_data)
@@ -905,9 +1101,37 @@ class MiotCloud(micloud.MiCloud):
         self._logout()
         return await self.async_login()
 
+    @staticmethod
+    def _remove_cookie(cookies, name):
+        if not cookies:
+            return
+        if isinstance(cookies, dict):
+            cookies.pop(name, None)
+        try:
+            for cookie in list(cookies):
+                cookie_name = getattr(cookie, 'name', None) or getattr(cookie, 'key', None)
+                if cookie_name != name:
+                    continue
+                try:
+                    cookies.clear(cookie.domain, cookie.path, cookie_name)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _logout(self):
         self.service_token = None
         self.async_session = None
+        self._remove_cookie(self.cookies, 'serviceToken')
+        self._remove_cookie(self.cookies, 'yetAnotherServiceToken')
+        self._remove_cookie(
+            getattr(getattr(self, 'session', None), 'cookies', None),
+            'serviceToken',
+        )
+        self._remove_cookie(
+            getattr(getattr(self, 'session', None), 'cookies', None),
+            'yetAnotherServiceToken',
+        )
 
     def _login_request(self, login_data=None):
         self._init_session(not login_data)
@@ -924,16 +1148,12 @@ class MiotCloud(micloud.MiCloud):
             if not location:
                 raise MiCloudAuthenticationError('Xiaomi verify did not return location')
             response = self.account_get(location, allow_redirects=True, response=True)
-            # Do not return early here: `_finalize_login_response()` only stores
-            # service_token/user_id/cuser_id, it never sets `ssecurity`, and the
-            # `identity/result/check` response carries no `ssecurity` either.
-            # Returning early skips `_login_step1()` (the only place that fetches
-            # `ssecurity` on this path) and `_login_step3()`, leaving `ssecurity`
-            # as None so every api.io.mi.com request fails with "invalid signature".
-            self._finalize_login_response(response)
-            if skip_url := self._extract_confirm_phone_skip_url(response):
-                response = self.account_get(skip_url, allow_redirects=True, response=True)
-                self._finalize_login_response(response)
+            # The redirect chain after verification can carry the service token
+            # without `ssecurity`; return early only once both are known, else
+            # continue through `_login_step1()` (the only other place that
+            # fetches `ssecurity`) so api.io.mi.com requests are signed.
+            if self._complete_verified_login(response) and self.ssecurity:
+                return True
             auth = self._login_step1()
             location = auth.get('location', '')
             # After identity verify, serviceLogin often returns ssecurity with no
@@ -975,7 +1195,7 @@ class MiotCloud(micloud.MiCloud):
             self.user_id = auth.get('userId', self.user_id)
             self.cuser_id = auth.get('cUserId', self.cuser_id)
             self.ssecurity = auth.get('ssecurity', self.ssecurity)
-            self._capture_pass_token(auth.get('passToken'))
+            self._capture_pass_token(value=auth)
             self.async_session = None
         return auth
 
@@ -1011,7 +1231,7 @@ class MiotCloud(micloud.MiCloud):
             self.user_id = str(auth.get('userId', ''))
             self.cuser_id = auth.get('cUserId')
             self.ssecurity = auth.get('ssecurity')
-            self._capture_pass_token(auth.get('passToken'))
+            self._capture_pass_token(value=auth, cookies=response.cookies)
             if self.sid != 'xiaomiio':
                 sign = f'nonce={auth.get("nonce")}&{auth.get("ssecurity")}'
                 sign = hashlib.sha1(sign.encode()).digest()
@@ -1074,14 +1294,25 @@ class MiotCloud(micloud.MiCloud):
     def _finalize_login_response(self, response):
         if not response:
             return False
-        cookies = response.cookies
-        service_token = self._cookie_value(cookies, 'serviceToken')
-        if not service_token:
+        data, ssecurity = self._capture_response_auth(response)
+        service_token = (
+            self._response_cookie_value(response, 'serviceToken')
+            or data.get('serviceToken')
+        )
+        if not isinstance(service_token, str) or not service_token.strip():
             return False
-        self.service_token = service_token
-        self.user_id = self._cookie_value(cookies, 'userId') or self.user_id
-        self.cuser_id = self._cookie_value(cookies, 'cUserId') or self.cuser_id
-        self._capture_pass_token(cookies=cookies)
+        self.service_token = service_token.strip()
+        self.user_id = (
+            data.get('userId')
+            or self._response_cookie_value(response, 'userId')
+            or self.user_id
+        )
+        self.cuser_id = (
+            data.get('cUserId')
+            or self._response_cookie_value(response, 'cUserId')
+            or self.cuser_id
+        )
+        self.ssecurity = ssecurity or self.ssecurity
         self.async_session = None
         return True
 
@@ -1102,13 +1333,24 @@ class MiotCloud(micloud.MiCloud):
     def _login_step3(self, location):
         self.session.headers.update({'content-type': 'application/x-www-form-urlencoded'})
         response = self.account_get(location, response=True)
-        cookies = response.cookies
-        service_token = self._cookie_value(cookies, 'serviceToken')
-        if service_token:
-            self.service_token = service_token
-            self.user_id = self._cookie_value(cookies, 'userId') or self.user_id
-            self.cuser_id = self._cookie_value(cookies, 'cUserId') or self.cuser_id
-            self._capture_pass_token(cookies=cookies)
+        data, ssecurity = self._capture_response_auth(response)
+        service_token = (
+            self._response_cookie_value(response, 'serviceToken')
+            or data.get('serviceToken')
+        )
+        if isinstance(service_token, str) and service_token.strip():
+            self.service_token = service_token.strip()
+            self.user_id = (
+                data.get('userId')
+                or self._response_cookie_value(response, 'userId')
+                or self.user_id
+            )
+            self.cuser_id = (
+                data.get('cUserId')
+                or self._response_cookie_value(response, 'cUserId')
+                or self.cuser_id
+            )
+            self.ssecurity = ssecurity or self.ssecurity
             self.async_session = None
             return response
         is_sts = (
@@ -1279,6 +1521,7 @@ class MiotCloud(micloud.MiCloud):
                 raise MiCloudException('Xiaomi verify request failed') from exc
             if not isinstance(data, dict):
                 raise MiCloudException('Xiaomi verify response unparseable')
+            self._capture_pass_token(value=data)
             last = data
             if type(data.get('code')) is int and data['code'] == 0:
                 if not data.get('location'):
@@ -1312,7 +1555,7 @@ class MiotCloud(micloud.MiCloud):
             }
         cookies = self._cookie_dict(resp.cookies)
         self.cookies.update(cookies)
-        self._capture_pass_token(cookies=resp.cookies)
+        self._capture_pass_token(value=data, cookies=resp.cookies)
         _LOGGER.debug('Xiaomi account request %s %s: code=%s',
                       method, parse.urlsplit(url).path, data.get('code'))
         if response:
@@ -1532,7 +1775,7 @@ class MiotCloud(micloud.MiCloud):
             ):
                 if last_refresh_result is True and not last_refresh_persisted:
                     try:
-                        await self.async_stored_auth(save=True)
+                        await self._async_save_auth()
                         self._last_refresh_persisted = True
                     except Exception:
                         _LOGGER.debug(
@@ -1557,7 +1800,7 @@ class MiotCloud(micloud.MiCloud):
                     except Exception:
                         _LOGGER.debug('Failed to close expired Xiaomi API session', exc_info=True)
                 try:
-                    await self.async_stored_auth(save=True)
+                    await self._async_save_auth()
                     self._last_refresh_persisted = True
                 except Exception:
                     # The live session is still usable; the next successful
@@ -1698,6 +1941,8 @@ class MiotCloud(micloud.MiCloud):
                 await store.async_remove()
             old = {}
         if save:
+            if self.sid == CloudSid.XIAOMIIO:
+                self._capture_pass_token(cookies=self.cookies)
             cfg = self.to_auth_config()
             cfg.pop(CONF_PASSWORD, None)
             if (
@@ -1711,6 +1956,11 @@ class MiotCloud(micloud.MiCloud):
             else:
                 cfg['update_at'] = f'{datetime.fromtimestamp(int(time.time()))}'
             await store.async_save(cfg)
+            _LOGGER.debug(
+                'Xiaomi auth Store saved sid=%s pass_token_present=%s',
+                self.sid,
+                bool(cfg.get(CONF_PASS_TOKEN) or cfg.get('passToken')),
+            )
             return cfg
         return old
 

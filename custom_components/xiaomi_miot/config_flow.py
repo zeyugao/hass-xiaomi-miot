@@ -192,12 +192,48 @@ class BaseFlowHandler:
             raise MiCloudException('Login failed')
         return self.cloud
 
+    async def _persist_cloud_auth(self, cloud):
+        """Persist a completed login and verify that the Store is readable."""
+        async def _save_and_read():
+            saved = await cloud.async_stored_auth(save=True)
+            stored = await cloud.async_stored_auth(save=False)
+            return saved, stored
+
+        login_lock = getattr(cloud, '_login_lock', None)
+        if callable(login_lock):
+            async with login_lock():
+                saved, stored = await _save_and_read()
+        else:
+            saved, stored = await _save_and_read()
+        if not isinstance(stored, dict) or not stored.get('service_token'):
+            raise MiCloudException('Xiaomi auth Store missing service token')
+        expected_sid = getattr(cloud.sid, 'value', str(cloud.sid))
+        if stored.get('sid') not in (None, expected_sid):
+            raise MiCloudException('Xiaomi auth Store SID mismatch')
+        if cloud.sid == CloudSid.XIAOMIIO:
+            has_pass_token = bool(
+                stored.get(CONF_PASS_TOKEN) or stored.get('passToken')
+            )
+            if getattr(cloud, 'pass_token', None) and not has_pass_token:
+                raise MiCloudException('Xiaomi auth Store lost passToken')
+            if not has_pass_token:
+                _LOGGER.warning(
+                    'Xiaomi xiaomiio login succeeded without a persisted passToken'
+                )
+        if (
+            isinstance(saved, dict)
+            and saved.get('service_token') != stored.get('service_token')
+        ):
+            raise MiCloudException('Xiaomi auth Store changed during save')
+        return stored
+
     async def check_xiaomi_account(self, user_input, errors, renew_devices=False):
         dvs = []
         mic = None
         try:
             mic = await self.get_cloud(user_input)
             dvs = await mic.async_get_devices(renew=renew_devices) or []
+            await self._persist_cloud_auth(mic)
             if renew_devices:
                 await MiotSpec.async_get_model_type(self.hass, 'xiaomi.miot.auto', use_remote=True)
             self.context.pop('captchaIck', None)
@@ -813,7 +849,7 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
 
     async def _persist_and_reload(self, candidate):
         try:
-            await candidate.async_stored_auth(save=True)
+            await self._persist_cloud_auth(candidate)
         except Exception:
             return self._show_reauth_form(
                 'reauth_password',

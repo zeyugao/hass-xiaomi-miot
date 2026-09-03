@@ -71,9 +71,22 @@ async def test_too_many_logins_raises_micloud_exception(hass):
     c = _cloud(hass)
     c.login_times = 11
     from custom_components.xiaomi_miot.core.xiaomi_cloud import MiCloudException
-    with patch.object(c, "async_stored_auth", AsyncMock(return_value={})), \
+    with patch.object(c, "async_stored_auth", AsyncMock(return_value={})) as stored_auth, \
          pytest.raises(MiCloudException):
         await c.async_login_attempt()
+    stored_auth.assert_not_awaited()
+
+
+async def test_retry_budget_does_not_delete_auth_store(hass):
+    init_integration_data(hass)
+    c = _cloud(hass)
+    c.login_times = 6
+    c._login_request = lambda login_data=None: False
+
+    with patch.object(c, "async_stored_auth", AsyncMock(return_value={})) as stored_auth:
+        assert await c.async_login_attempt() is False
+
+    stored_auth.assert_not_awaited()
 
 
 async def test_login_verify_fe_skip_url_returns_success(hass):
@@ -111,7 +124,7 @@ async def test_login_verify_fe_skip_url_returns_success(hass):
             "https://account.xiaomi.com/pass2/confirmPhone"
             "?selected=0&phoneRecycleStatus=1&scene=1&userId=1"
         ):
-            assert kwargs.get("allow_redirects") is True
+            assert kwargs.get("allow_redirects") is False
             assert kwargs.get("response") is True
             return skipped_response
         if url == "https://sts.api.io.mi.com/sts":

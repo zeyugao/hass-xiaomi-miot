@@ -138,6 +138,7 @@ async def test_setup_success_aliases_same_object(hass):
     fake_cloud.user_id = "u"
     fake_cloud.default_server = "cn"
     fake_cloud.async_check_auth = AsyncMock(return_value=True)
+    fake_cloud._async_save_auth = AsyncMock(return_value={"service_token": "NEW"})
     fake_entry_obj = _make_entry_obj(fake_cloud)
     fake_entry_obj.clouds = {CloudSid.XIAOMIIO: fake_cloud}
     fake_entry_obj.cloud = fake_cloud
@@ -149,6 +150,7 @@ async def test_setup_success_aliases_same_object(hass):
     assert cfg[CONF_XIAOMI_CLOUD] is fake_cloud
     assert fake_entry_obj.clouds[CloudSid.XIAOMIIO] is fake_cloud
     assert fake_cloud.unique_id not in hass.data[DOMAIN].get("sessions", {})
+    fake_cloud._async_save_auth.assert_awaited_once_with()
     accounts = hass.data[DOMAIN].get("accounts", {})
     for v in accounts.values():
         if isinstance(v, dict):
