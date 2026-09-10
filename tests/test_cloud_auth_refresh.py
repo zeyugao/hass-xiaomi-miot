@@ -174,6 +174,63 @@ async def test_refresh_transport_failure_is_temporary_and_closes_session(hass):
     assert session.closed is True
 
 
+async def test_micoapi_refresh_uses_sid_client_sign_and_updates_session(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass, sid=CloudSid.MICOAPI)
+    cloud.pass_token = 'mico-pass'
+    cloud.service_token = 'old-service'
+    cloud.ssecurity = 'old-security'
+    session = _Session([
+        _Response(
+            '&&&START&&&' + json.dumps({
+                'code': 0,
+                'userId': '123',
+                'ssecurity': 'new-security',
+                'nonce': '123456',
+                'location': 'https://sts.example.test/mico',
+            }),
+            {'passToken': 'mico-pass'},
+        ),
+        _Response('', {'serviceToken': 'new-service', 'userId': '123'}),
+    ])
+
+    with patch(
+        'custom_components.xiaomi_miot.core.xiaomi_cloud.requests.Session',
+        return_value=session,
+    ):
+        result = await hass.async_add_executor_job(
+            cloud._refresh_micoapi_with_pass_token,
+        )
+
+    assert result is True
+    assert cloud.service_token == 'new-service'
+    assert cloud.ssecurity == 'new-security'
+    assert cloud.pass_token == 'mico-pass'
+    assert session.calls[0][1]['params'] == {'sid': 'micoapi', '_json': 'true'}
+    assert 'clientSign=' in session.calls[1][0]
+    assert session.calls[1][1]['allow_redirects'] is True
+
+
+async def test_micoapi_refresh_rejected_pass_token_is_explicit_failure(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass, sid=CloudSid.MICOAPI)
+    cloud.pass_token = 'mico-pass'
+    session = _Session([
+        _Response('&&&START&&&' + json.dumps({'code': 70016})),
+    ])
+
+    with patch(
+        'custom_components.xiaomi_miot.core.xiaomi_cloud.requests.Session',
+        return_value=session,
+    ):
+        result = await hass.async_add_executor_job(
+            cloud._refresh_micoapi_with_pass_token,
+        )
+
+    assert result is False
+    assert session.closed is True
+
+
 @pytest.mark.parametrize(
     'auth',
     [
@@ -452,7 +509,7 @@ async def test_second_api_response_auth_failure_does_not_retry_recursively(hass)
     assert cloud.service_token is None
 
 
-async def test_micoapi_api_auth_error_does_not_use_pass_token_refresh(hass):
+async def test_micoapi_api_auth_error_uses_micoapi_pass_token_refresh(hass):
     init_integration_data(hass)
     cloud = _cloud(hass, sid=CloudSid.MICOAPI)
     cloud.service_token = 'old'
@@ -460,13 +517,36 @@ async def test_micoapi_api_auth_error_does_not_use_pass_token_refresh(hass):
     cloud.async_request_rc4_api = AsyncMock(
         return_value=json.dumps({'code': 3, 'message': 'SERVICETOKEN_EXPIRED'})
     )
-    cloud.async_refresh_with_pass_token = AsyncMock(return_value=True)
+    cloud.async_refresh_micoapi_with_pass_token = AsyncMock(return_value=False)
+    cloud.async_check_micoapi_auth = AsyncMock(return_value=False)
 
     result = await cloud.async_request_api('audio/list', {}, raw=False)
 
     assert result['code'] == 3
-    cloud.async_refresh_with_pass_token.assert_not_awaited()
+    cloud.async_refresh_micoapi_with_pass_token.assert_awaited_once_with(
+        observed_token='old',
+    )
     assert cloud.service_token is None
+
+
+async def test_micoapi_api_expiry_refreshes_and_retries_once(hass):
+    init_integration_data(hass)
+    cloud = _cloud(hass, sid=CloudSid.MICOAPI)
+    cloud.service_token = 'old'
+    cloud.ssecurity = 'security'
+    cloud.async_request_rc4_api = AsyncMock(side_effect=[
+        json.dumps({'code': 3, 'message': 'SERVICETOKEN_EXPIRED'}),
+        json.dumps({'code': 0, 'result': {'ok': True}}),
+    ])
+    cloud.async_refresh_micoapi_with_pass_token = AsyncMock(return_value=True)
+
+    result = await cloud.async_request_api('audio/list', {}, raw=False)
+
+    assert result == {'code': 0, 'result': {'ok': True}}
+    cloud.async_refresh_micoapi_with_pass_token.assert_awaited_once_with(
+        observed_token='old',
+    )
+    assert cloud.async_request_rc4_api.await_count == 2
 
 
 async def test_auth_probe_uses_pass_token_before_password_login(hass):
@@ -552,6 +632,38 @@ async def test_store_persists_pass_token_without_password(hass):
     assert saved[CONF_PASS_TOKEN] == 'pass'
     assert 'password' not in saved
     assert saved['service_token'] == 'service'
+
+
+async def test_micoapi_store_persists_and_restores_pass_token(hass):
+    init_integration_data(hass)
+    _MemoryStore.data = {}
+    cloud = _cloud(hass, sid=CloudSid.MICOAPI)
+    cloud.user_id = '123'
+    cloud.pass_token = 'mico-pass'
+    cloud.service_token = 'mico-service'
+    cloud.ssecurity = 'mico-security'
+
+    with patch('custom_components.xiaomi_miot.core.xiaomi_cloud.Store', _MemoryStore):
+        saved = await cloud.async_stored_auth(save=True)
+        assert saved[CONF_PASS_TOKEN] == 'mico-pass'
+
+        async def _stored(self, *args, **kwargs):
+            return dict(_MemoryStore.data)
+
+        with patch.object(MiotCloud, 'async_stored_auth', _stored):
+            restored = await MiotCloud.from_token(
+                hass,
+                {
+                    'username': 'u',
+                    'password': 'password',
+                    'server_country': 'cn',
+                    'sid': CloudSid.MICOAPI,
+                    'user_id': '123',
+                    'service_token': 'config-service',
+                },
+                login=False,
+            )
+    assert restored.pass_token == 'mico-pass'
 
 
 async def test_config_representation_does_not_include_pass_token(hass):

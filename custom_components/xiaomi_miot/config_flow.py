@@ -210,7 +210,7 @@ class BaseFlowHandler:
         expected_sid = getattr(cloud.sid, 'value', str(cloud.sid))
         if stored.get('sid') not in (None, expected_sid):
             raise MiCloudException('Xiaomi auth Store SID mismatch')
-        if cloud.sid == CloudSid.XIAOMIIO:
+        if cloud.sid in (CloudSid.XIAOMIIO, CloudSid.MICOAPI):
             has_pass_token = bool(
                 stored.get(CONF_PASS_TOKEN) or stored.get('passToken')
             )
@@ -218,7 +218,8 @@ class BaseFlowHandler:
                 raise MiCloudException('Xiaomi auth Store lost passToken')
             if not has_pass_token:
                 _LOGGER.warning(
-                    'Xiaomi xiaomiio login succeeded without a persisted passToken'
+                    'Xiaomi %s login succeeded without a persisted passToken',
+                    cloud.sid,
                 )
         if (
             isinstance(saved, dict)
