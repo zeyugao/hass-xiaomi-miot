@@ -214,7 +214,6 @@ async def test_cloud_flow_completes_after_wrong_code_without_rotating_session(
     wire = _Wire(flag, captcha, redirect)
     monkeypatch.setattr(requests, "Session", lambda: _Session(wire))
     c = _cloud(hass)
-    c.async_stored_auth = AsyncMock(return_value={})
     c.async_get_devices = AsyncMock(return_value=[{"did": "test-plug"}])
     async def check_auth(notify=False):
         return await c.async_login()

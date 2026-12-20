@@ -62,9 +62,7 @@ async def test_verify_ticket_success_returns_data(hass):
 async def test_verify_ticket_captures_json_pass_token(hass):
     init_integration_data(hass)
     c = _cloud(hass)
-    c.attrs["verify_url"] = "https://account.xiaomi.com/identity/authStart"
-    c.attrs["identity_session"] = "IS"
-    c.check_identity_list = lambda url, path="fe/service/identity/authStart": [4]
+    _issued_challenge(c)
     c.account_post = lambda *a, **k: {
         "code": 0,
         "location": "/x?userId=1",
